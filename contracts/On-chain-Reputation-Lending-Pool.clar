@@ -261,3 +261,89 @@
         (ok loan-id)
     )
 )
+
+
+(define-map lender-deposits
+    principal
+    {
+        amount: uint,
+        share-percentage: uint,
+        deposit-block: uint,
+        total-yield-claimed: uint,
+    }
+)
+
+(define-map lender-yields
+    principal
+    uint
+)
+
+(define-read-only (get-lender-info (lender principal))
+    (default-to {
+        amount: u0,
+        share-percentage: u0,
+        deposit-block: u0,
+        total-yield-claimed: u0,
+    }
+        (map-get? lender-deposits lender)
+    )
+)
+
+(define-read-only (get-lender-yield (lender principal))
+    (default-to u0 (map-get? lender-yields lender))
+)
+
+(define-private (calculate-share-percentage (lender-amount uint) (total-pool uint))
+    (if (is-eq total-pool u0)
+        u0
+        (/ (* lender-amount u10000) total-pool)
+    )
+)
+
+(define-private (distribute-interest-to-lenders (interest uint))
+    (ok interest)
+)
+
+(define-public (enhanced-deposit (amount uint))
+    (let (
+            (current-pool (var-get total-pool-balance))
+            (existing-deposit (get-lender-info tx-sender))
+            (new-total-amount (+ (get amount existing-deposit) amount))
+            (new-pool-balance (+ current-pool amount))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        
+        (map-set lender-deposits tx-sender {
+            amount: new-total-amount,
+            share-percentage: (calculate-share-percentage new-total-amount new-pool-balance),
+            deposit-block: stacks-block-height,
+            total-yield-claimed: (get total-yield-claimed existing-deposit),
+        })
+        
+        (var-set total-pool-balance new-pool-balance)
+        (ok amount)
+    )
+)
+
+(define-public (claim-yield)
+    (let (
+            (yield-amount (get-lender-yield tx-sender))
+            (lender-info (get-lender-info tx-sender))
+        )
+        (asserts! (> yield-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= yield-amount (var-get total-pool-balance)) ERR_INSUFFICIENT_BALANCE)
+        
+        (try! (as-contract (stx-transfer? yield-amount tx-sender tx-sender)))
+        
+        (map-set lender-yields tx-sender u0)
+        (map-set lender-deposits tx-sender
+            (merge lender-info {
+                total-yield-claimed: (+ (get total-yield-claimed lender-info) yield-amount),
+            })
+        )
+        
+        (var-set total-pool-balance (- (var-get total-pool-balance) yield-amount))
+        (ok yield-amount)
+    )
+)
