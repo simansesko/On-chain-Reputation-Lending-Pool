@@ -11,6 +11,12 @@
 (define-constant MAX_CREDIT_MULTIPLIER u5)
 (define-constant LOAN_DURATION_BLOCKS u1000)
 
+(define-constant ERR_EXTENSION_LIMIT_REACHED (err u107))
+(define-constant ERR_ALREADY_OVERDUE (err u108))
+(define-constant EXTENSION_BLOCKS u500)
+(define-constant EXTENSION_FEE_RATE u2)
+(define-constant MAX_EXTENSIONS u2)
+
 (define-data-var total-pool-balance uint u0)
 (define-data-var next-loan-id uint u1)
 
@@ -35,6 +41,7 @@
         start-block: uint,
         due-block: uint,
         repaid: bool,
+        extensions-used: uint,
     }
 )
 
@@ -159,6 +166,7 @@
             start-block: current-block,
             due-block: due-block,
             repaid: false,
+            extensions-used: u0,
         })
 
         (map-set user-loans tx-sender
@@ -345,5 +353,61 @@
         
         (var-set total-pool-balance (- (var-get total-pool-balance) yield-amount))
         (ok yield-amount)
+    )
+)
+
+(define-public (extend-loan (loan-id uint))
+    (let (
+        (loan (unwrap! (map-get? active-loans loan-id) ERR_LOAN_NOT_FOUND))
+        (borrower (get borrower loan))
+        (principal-amount (get amount loan))
+        (current-block stacks-block-height)
+        (extension-fee (/ (* principal-amount EXTENSION_FEE_RATE) u100))
+        (extensions-used (get extensions-used loan))
+    )
+
+        (asserts! (is-eq tx-sender borrower) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+        (asserts! (<= current-block (get due-block loan)) ERR_ALREADY_OVERDUE)
+        (asserts! (< (get extensions-used loan) MAX_EXTENSIONS) ERR_EXTENSION_LIMIT_REACHED)
+        
+        (try! (stx-transfer? extension-fee tx-sender (as-contract tx-sender)))
+        (var-set total-pool-balance (+ (var-get total-pool-balance) extension-fee))
+        
+        (map-set active-loans loan-id (merge loan {
+            due-block: (+ (get due-block loan) EXTENSION_BLOCKS),
+            extensions-used: (+ extensions-used u1),
+        }))
+        
+        (let (
+                (current-rep (get-user-reputation borrower))
+                (penalty-score (if (>= (get score current-rep) u5)
+                    (- (get score current-rep) u5)
+                    u0
+                ))
+            )
+            (map-set user-reputation borrower (merge current-rep {
+                score: penalty-score,
+                last-update: current-block,
+            }))
+        )
+        
+        (ok {
+            new-due-block: (+ (get due-block loan) EXTENSION_BLOCKS),
+            fee-paid: extension-fee,
+            extensions-remaining: (- MAX_EXTENSIONS (+ extensions-used u1)),
+        })
+    )
+)
+
+(define-read-only (get-extension-info (loan-id uint))
+    (match (map-get? active-loans loan-id)
+        loan-data (ok {
+            extensions-used: (get extensions-used loan-data),
+            extensions-available: (- MAX_EXTENSIONS (get extensions-used loan-data)),
+            extension-fee: (/ (* (get amount loan-data) EXTENSION_FEE_RATE) u100),
+            blocks-per-extension: EXTENSION_BLOCKS,
+        })
+        ERR_LOAN_NOT_FOUND
     )
 )
